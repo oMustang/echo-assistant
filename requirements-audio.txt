@@ -1,0 +1,10 @@
+# Native Apple Silicon only. Published MLX Audio 0.6.5 adapter APIs inspected.
+# Kokoro uses trf=False: install only the small English pronunciation stack.
+# misaki[en] also installs spacy-curated-transformers/PyTorch, which is unnecessary here.
+mlx-audio[stt]==0.6.5
+misaki==0.9.4
+soundfile==0.14.0
+spacy==3.8.14
+num2words==0.5.14
+phonemizer-fork==3.3.2
+espeakng-loader==0.2.4

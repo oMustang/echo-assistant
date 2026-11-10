@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./scripts/setup
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+ ./scripts/prepare-audio
+fi
+if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+ if ! ./scripts/search-start; then echo 'Search setup could not finish. Starting IM so local chat and voice remain usable.'; fi
+else
+ echo 'Docker Desktop is not running. Search is unavailable until you run if ! ./scripts/search-start; then echo 'Search setup could not finish. Starting IM so local chat and voice remain usable.'; fi.'
+fi
+exec ./scripts/start

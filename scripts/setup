@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PYTHON="${IM_PYTHON:-python3.12}"
+if ! command -v "$PYTHON" >/dev/null; then
+  echo 'Python 3.12 is required. On Mac: brew install python@3.12 node ffmpeg espeak-ng'
+  exit 1
+fi
+"$PYTHON" -c 'import sys; assert sys.version_info[:2] == (3,12), "Please use Python 3.12"'
+command -v node >/dev/null || { echo 'Install Node 22.12+ (or 24 LTS).'; exit 1; }
+node -e 'const [major,minor]=process.versions.node.split(".").map(Number);if(major<22||(major===22&&minor<12))process.exit(1)' || { echo 'Node 22.12+ required'; exit 1; }
+"$PYTHON" -m venv .venv
+.venv/bin/python -m pip install -r requirements.lock
+npm ci --prefix frontend
+npm run build --prefix frontend
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+ .venv/bin/python -c 'import platform,sys; sys.exit(0 if int(platform.mac_ver()[0].split(".")[0])>=15 else "This pinned speech stack requires macOS 15+. Typed chat can still run.")'
+ .venv/bin/python -m pip install -r requirements-audio.txt -c requirements-audio.lock
+ .venv/bin/python -m pip freeze > .audio-resolved.txt
+else
+ echo 'Apple Silicon speech dependencies skipped on this computer. Typed chat is available.'
+fi
+chmod +x scripts/*
+echo 'Installed. Run ./scripts/prepare-audio for speech downloads, ./scripts/search-start for search, then ./scripts/start.'

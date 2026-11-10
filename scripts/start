@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[ -x .venv/bin/python ] || { echo 'Run ./scripts/setup first.'; exit 1; }
+[ -f frontend/dist/index.html ] || { echo 'Frontend missing. Run ./scripts/setup.'; exit 1; }
+export PYTHONPATH="$PWD/backend${PYTHONPATH:+:$PYTHONPATH}"
+# Restart previously prepared search without pulling images or installing anything.
+if [ -f .env ] && [ -f search-config/settings.yml ] && command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+ docker compose up -d --pull never --no-build || echo 'Search did not start. IM will show its unavailable state.'
+ if [ -f search-config/.im-restart-needed ]; then
+  if docker compose restart searxng; then rm -f search-config/.im-restart-needed; fi
+ fi
+fi
+# Foreground, exactly one server and audio worker. Ctrl+C shuts down what IM owns.
+exec .venv/bin/python scripts/launch.py

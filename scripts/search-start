@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+command -v docker >/dev/null || { echo 'Install and start Docker Desktop first.'; exit 1; }
+docker info >/dev/null 2>&1 || { echo 'Start Docker Desktop, then retry.'; exit 1; }
+mkdir -p search-config
+if [ ! -f search-config/settings.yml ]; then
+ .venv/bin/python - <<'PY'
+from pathlib import Path
+import secrets
+Path('search-config/settings.yml').write_text('use_default_settings: true\nserver:\n  secret_key: "'+secrets.token_hex(32)+'"\n  limiter: false\n  image_proxy: false\nsearch:\n  formats:\n    - html\n    - json\n')
+PY
+fi
+.venv/bin/python - <<'PY'
+from pathlib import Path
+import re,shutil
+p=Path('search-config/settings.yml')
+text=p.read_text()
+if not re.search(r'(?m)^outgoing\s*:',text):
+ shutil.copy2(p,p.with_name('settings.yml.before-im-search-repair'))
+ p.write_text(text.rstrip()+'\noutgoing:\n  request_timeout: 2.0\n  max_request_timeout: 3.0\n  retries: 0\n')
+ Path('search-config/.im-restart-needed').touch()
+PY
+# Freeze the actual pulled image by digest after the first successful pull.
+# Reuse that digest on later starts; no silent updates.
+if [ ! -f .env ]; then
+ docker pull searxng/searxng:latest
+ image="$(docker image inspect searxng/searxng:latest --format '{{index .RepoDigests 0}}')"
+ printf 'SEARXNG_IMAGE=%s\n' "$image" > .env
+fi
+docker compose up -d
+if [ -f search-config/.im-restart-needed ]; then
+ docker compose restart searxng
+ rm -f search-config/.im-restart-needed
+fi
+.venv/bin/python scripts/search_probe.py
