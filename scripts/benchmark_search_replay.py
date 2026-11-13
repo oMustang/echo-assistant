@@ -14,7 +14,7 @@ async def main():
  with sqlite3.connect((data_dir()/'im.sqlite3').as_uri()+'?mode=ro',uri=True) as db:
   settings=DEFAULTS|{k:json.loads(v) for k,v in db.execute('select key,value from settings')};prompt=db.execute('select text from prompt_versions order by id desc limit 1').fetchone()[0]
   prefs=[dict(text=t,enabled=bool(e)) for t,e in db.execute('select text,enabled from preferences')]
- settings['num_ctx']=4096;model=Recorder();original=policy.build_context;rows=[]
+ settings['num_ctx']=4096;model=Recorder(settings['runtime']);original=policy.build_context;rows=[]
  def compact(*a,**kw):
   messages,sources,budget=original(*a,**kw)
   # Remove URL path/query and retrieval timestamp overhead only; preserve every excerpt.

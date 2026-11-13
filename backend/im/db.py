@@ -52,15 +52,21 @@ class DB:
     def prompt(self):
         return self.one("SELECT * FROM prompt_versions ORDER BY id DESC LIMIT 1")
 
-    def messages(self, cid):
+    def messages(self, cid, include_native=False):
         rows = self.rows(
             "SELECT m.*,p.packet AS context_packet FROM messages m LEFT JOIN message_context p ON p.message_id=m.id WHERE conversation_id=? ORDER BY m.rowid", (cid,))
-        source_rows = self.rows("SELECT s.* FROM sources s JOIN messages m ON m.id=s.message_id WHERE m.conversation_id=? ORDER BY s.number", (cid,))
+        source_rows = self.rows("SELECT s.*,p.input_excerpt FROM sources s JOIN messages m ON m.id=s.message_id LEFT JOIN source_passages p ON p.message_id=s.message_id AND p.number=s.number WHERE m.conversation_id=? ORDER BY s.number", (cid,))
         by_message = {}
         for source in source_rows:
-            by_message.setdefault(source['message_id'], []).append({k:source[k] for k in ('number','url','title','excerpt','snippet_only','retrieved')})
+            by_message.setdefault(source['message_id'], []).append({k:source[k] for k in ('number','url','title','excerpt','snippet_only','retrieved','input_excerpt')})
         for m in rows:
             if m["role"] == "assistant" and ContentFilter.marker.search(m["text"]):
                 m["text"] = clean_answer(m["text"])
             m["sources"] = by_message.get(m['id'], [])
+        if include_native:
+            exchanges = {x['message_id']:json.loads(x['payload']) for x in self.rows(
+                'SELECT e.* FROM model_exchanges e JOIN messages m ON m.id=e.message_id WHERE m.conversation_id=? AND m.status=?', (cid, 'complete'))}
+            for m in rows:
+                if m['id'] in exchanges:
+                    m['model_exchange'] = exchanges[m['id']]
         return rows

@@ -33,19 +33,17 @@ def main():
         }
     except Exception as e:
         report["app_error"] = str(e)
-    for label, path, payload in (
-        ("version", "/api/version", None),
-        ("loaded_models", "/api/ps", None),
-        ("model_info", "/api/show", {"model": model}),
-    ):
-        try:
-            value, seconds = request("http://127.0.0.1:11434" + path, payload)
-            if label == "model_info":
-                value = {k: value.get(k) for k in ("details", "capabilities")}
-            report[label] = value
-            report[label + "_request_seconds"] = seconds
-        except Exception as e:
-            report[label + "_error"] = str(e)
+    import asyncio
+    from im.providers.factory import provider
+    from im.db import DB
+    from im.config import data_dir
+    settings = DB(data_dir()).settings()
+    report['runtime'] = settings['runtime']
+    try:
+        info = asyncio.run(provider(settings).inspect(settings['model']))
+        report['inference'] = {k: info.get(k) for k in ('runtime', 'model', 'details', 'capabilities', 'context', 'template_sha256')}
+    except Exception as exc:
+        report['inference_error'] = str(exc)
     if platform.system() == "Darwin":
         for label, args in (
             ("swap", ["/usr/sbin/sysctl", "vm.swapusage"]),

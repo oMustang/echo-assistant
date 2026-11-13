@@ -23,3 +23,7 @@ INSERT INTO recall_fts(message_id,conversation_id,text) SELECT id,conversation_i
 INSERT OR IGNORE INTO migrations VALUES(2);
 
 CREATE TABLE IF NOT EXISTS revoked_recall(message_id TEXT PRIMARY KEY);
+
+CREATE TABLE IF NOT EXISTS turn_metrics(message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, timings TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS source_passages(message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, number INTEGER NOT NULL, input_excerpt TEXT NOT NULL, PRIMARY KEY(message_id,number));
+CREATE TABLE IF NOT EXISTS model_exchanges(message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, payload TEXT NOT NULL);

@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTHONPATH="$PWD/backend:$PWD/scripts${PYTHONPATH:+:$PYTHONPATH}"
+exec .venv/bin/python scripts/benchmark_rework.py "$@"

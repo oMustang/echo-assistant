@@ -3,6 +3,9 @@ from pathlib import Path
 import uvicorn
 from im.config import data_dir
 from im.app import create_app
+from im.db import DB
+from im.runtime import ManagedRuntime, load_manifest
+from im.profiles import from_manifest
 
 
 def main():
@@ -21,7 +24,16 @@ def main():
             sys.exit(
                 "Port 8765 is already in use. Stop the existing app before starting IM."
             )
-    # No automatic Ollama model installation or service ownership assumptions.
+    runtime = ManagedRuntime()
+    if DB(root).settings()["runtime"] == "llamacpp":
+        try:
+            profile = from_manifest(load_manifest(verify=False))
+            if DB(root).settings()['num_ctx'] != profile.context:
+                raise RuntimeError('Saved context differs from selected runtime profile; select matching settings before startup')
+            runtime.start()
+        except Exception as exc:
+            lock.close()
+            sys.exit(str(exc))
     print(
         "IM → http://127.0.0.1:8765\nCtrl+C to stop. Health: ./scripts/doctor",
         flush=True,
@@ -55,6 +67,7 @@ def main():
             timeout_graceful_shutdown=5,
         )
     finally:
+        runtime.close()
         pid.unlink(missing_ok=True)
         lock.close()
 

@@ -39,6 +39,7 @@ async def test_100_turn_session_budgets_and_early_recall(tmp_path):
     from test_app import frames
     from im.context import estimate
     model=FakeOllama();app=create_app(tmp_path,model,FakeSearch())
+    app.state.db.save_settings({'recall_mode':'archive'})  # Explicit legacy archive control.
     async with await client_for(app) as c:
         cid=await new(c)
         await chat(c,cid,text='my car is a 2010 BMW 328i')

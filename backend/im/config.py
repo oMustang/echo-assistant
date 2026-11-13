@@ -2,7 +2,12 @@ from pathlib import Path
 import os, platform
 
 DEFAULTS = dict(
+    # Temporary migration selection; promotion explicitly persists llamacpp.
+    runtime="ollama",
     model="echo",
+    recall_mode="recent",
+    search_context_policy="legacy",
+    search_evidence_budget=900,
     num_ctx=4096,
     max_tokens=512,
     auto_speak=True,
@@ -38,4 +43,5 @@ def data_dir():
 
 
 OLLAMA = "http://127.0.0.1:11434"
+LLAMACPP = "http://127.0.0.1:8081"
 SEARCH = "http://127.0.0.1:8888"

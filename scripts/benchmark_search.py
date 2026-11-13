@@ -33,7 +33,7 @@ QUESTIONS = [
 ]
 
 async def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--limit',type=int,default=20); ap.add_argument('--quick',action='store_true'); args=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--limit',type=int,default=20); ap.add_argument('--quick',action='store_true'); ap.add_argument('--runtime',choices=['ollama','llamacpp']); args=ap.parse_args()
     out=Path('benchmark-results')/datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-live-search');out.mkdir(mode=0o700)
     settings=DEFAULTS.copy(); prefs=[]
     with sqlite3.connect((data_dir()/'im.sqlite3').as_uri()+'?mode=ro',uri=True) as db:
@@ -41,8 +41,10 @@ async def main():
         prompt=db.execute('SELECT text FROM prompt_versions ORDER BY id DESC LIMIT 1').fetchone()[0]
         prefs=[dict(text=t,enabled=bool(e)) for t,e in db.execute('SELECT text,enabled FROM preferences')]
     settings['num_ctx']=4096
-    meta=dict(context=4096,model=settings['model'],max_tokens=settings['max_tokens'],sampling='saved/model defaults',prompt_sha256=fingerprint(prompt),speech='excluded',frontend='backend stream only; UI render not measured',settings_hash=fingerprint(Path('search-config/settings.yml').read_text()))
-    model=Recorder();info=await model.inspect(settings['model']);meta['details']=info.get('details')
+    if args.runtime:settings['runtime']=args.runtime
+    meta=dict(runtime=settings['runtime'],context=4096,model=settings['model'],max_tokens=settings['max_tokens'],sampling='saved/model defaults',prompt_sha256=fingerprint(prompt),speech='excluded',frontend='backend stream only; UI render not measured',settings_hash=fingerprint(Path('search-config/settings.yml').read_text()))
+    model=Recorder(settings['runtime']);info=await model.inspect(settings['model']);meta['details']=info.get('details')
+    if settings['runtime']=='llamacpp':settings['num_ctx']=info['context'];meta['context']=info['context']
     (out/'metadata.json').write_text(json.dumps(meta,indent=2))
     original_client=httpx.AsyncClient; original_reader=search.read_page; events=[]
     async def response_hook(response):
@@ -100,6 +102,7 @@ async def main():
             h.extend([dict(role='user',text=q,context_packet=r['packet'],status='complete'),dict(role='assistant',text=r['answer'],status='complete')])
         await run('personality-edit',QUESTIONS[0],edited=True)
         await run('resume',QUESTIONS[0],h)
+        if settings['runtime'] != 'ollama':return
         # Explicit unload polling: API residency, not a claim about settled Metal footprint.
         lifecycle=[]
         async with original_client(base_url=OLLAMA,trust_env=False,timeout=180) as c:

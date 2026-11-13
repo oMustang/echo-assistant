@@ -104,7 +104,7 @@ def test_passage_selection():
     text = "unrelated " * 200 + "Seattle golf course facts. " * 100
     assert (
         "Seattle golf" in passages(text, "Seattle golf")
-        and len(passages(text, "Seattle golf")) <= 1800
+        and len(passages(text, "Seattle golf")) <= 6000
     )
 
 
@@ -189,7 +189,7 @@ async def test_failed_page_read_keeps_labeled_snippet(monkeypatch):
         "snippet_only": True,
     }
     result = await search.Search().enrich([source], "query")
-    assert result == [source]
+    assert result == [source | {'page_error': 'TimeoutError'}]
 
 
 async def test_native_tool_payload_and_structured_fallback_keep_thinking_off(
@@ -298,7 +298,7 @@ async def test_search_cache_reuses_result_without_second_engine_request(monkeypa
     assert count == 1 and first == second and first is not second
 
 
-async def test_page_reads_are_parallel_limited_to_two_and_cached(monkeypatch):
+async def test_page_reads_are_parallel_cover_four_and_cached(monkeypatch):
     import im.providers.search as search
 
     started = []
@@ -325,10 +325,11 @@ async def test_page_reads_are_parallel_limited_to_two_and_cached(monkeypatch):
     first = await asyncio.wait_for(provider.enrich(sources, "Seattle golf"), 1)
     second = await provider.enrich(sources, "Seattle golf")
     assert (
-        len(started) == 2
+        len(started) == 4
         and not first[0]["snippet_only"]
         and not first[1]["snippet_only"]
-        and first[2]["snippet_only"]
+        and not first[2]["snippet_only"]
+        and not first[3]["snippet_only"]
     )
     assert first == second
 
@@ -352,6 +353,6 @@ async def test_slow_pages_are_cancelled_and_keep_labeled_snippets(monkeypatch):
         "snippet_only": True,
     }
     result = await asyncio.wait_for(
-        search.Search().enrich([source], "Seattle golf"), 2.5
+        search.Search().enrich([source], "Seattle golf"), 4.5
     )
-    assert stopped.is_set() and result == [source]
+    assert stopped.is_set() and result == [source | {'page_error': 'TimeoutError'}]

@@ -357,7 +357,11 @@ async def test_ten_turns_with_two_searches(fixture):
         assert len((await c.get("/api/conversations/" + cid)).json()["messages"]) == 20
 
 
-async def test_audio_failure_preserves_chat(fixture):
+async def test_audio_failure_preserves_chat(fixture, monkeypatch):
+    from im.audio_worker import AudioWorker
+    async def fail(*args, **kwargs):
+        raise RuntimeError('Synthetic audio failure')
+    monkeypatch.setattr(AudioWorker, 'run', fail)
     app, _, _ = fixture
     async with await client_for(app) as c:
         cid = await new(c)
@@ -493,3 +497,17 @@ async def test_legacy_reply_cleaned_for_read_and_context_without_rewriting_db(fi
         )
         await chat(c, cid, text="next")
         assert model.calls[-1][1][-2]["content"] == "final"
+
+async def test_failed_turn_retains_safe_error_in_metrics(tmp_path):
+    class Broken(FakeOllama):
+        async def stream(self, *args, **kwargs):
+            raise ValueError('The model returned invalid search arguments.')
+            yield
+    app = create_app(tmp_path, Broken(), FakeSearch())
+    async with await client_for(app) as c:
+        cid = await new(c)
+        response = await chat(c, cid)
+        assert 'event: error' in response.text
+    metrics = json.loads(app.state.db.one('SELECT timings FROM turn_metrics')['timings'])
+    assert metrics['error_type'] == 'ValueError'
+    assert metrics['error'] == 'The model returned invalid search arguments.'

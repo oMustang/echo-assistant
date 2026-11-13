@@ -4,6 +4,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, chatStream, cite } from "./api";
 import "./style.css";
+import {PcmPlayer, ConversationMic} from './voice';
 
 type Source = {
   number: number;
@@ -23,6 +24,9 @@ type Message = {
 };
 type Conversation = { id: string; title: string };
 type Settings = {
+  runtime: "ollama" | "llamacpp";
+  search_context_policy: "legacy" | "compact";
+  search_evidence_budget: number;
   model: string;
   num_ctx: number;
   max_tokens: number;
@@ -69,6 +73,11 @@ function App() {
     [notice, setNotice] = useState("");
   const [playFallback, setPlayFallback] = useState(false),
     [playing, setPlaying] = useState(false);
+  const [conversationMode,setConversationMode]=useState(false);
+  const liveMic=useRef<ConversationMic|null>(null);
+  const pcmPlayer=useRef(new PcmPlayer());
+  const latestSend=useRef<(value:string)=>void>(()=>{});
+  const voiceMetrics=useRef<Record<string,number>|null>(null);
   const holdActive = useRef(false),
     micStarting = useRef(false);
   const controller = useRef<AbortController | null>(null),
@@ -113,6 +122,8 @@ function App() {
       controller.current?.abort();
       stream.current?.getTracks().forEach((t) => t.stop());
       audio.current?.pause();
+      void liveMic.current?.stop();
+      pcmPlayer.current.close();
     };
   }, []);
   useEffect(() => {
@@ -122,6 +133,7 @@ function App() {
     end.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, state]);
   function resetAudio() {
+    pcmPlayer.current.stop();
     audio.current?.pause();
     if (audio.current) {
       audio.current.removeAttribute("src");
@@ -149,6 +161,16 @@ function App() {
     setState("cancelled");
     if (turn.current)
       api("/turns/" + turn.current + "/cancel", "POST").catch(() => {});
+  }
+  async function toggleConversation(){
+    if(liveMic.current){await liveMic.current.stop();liveMic.current=null;setConversationMode(false);stop();return;}
+    stop();setConversationMode(true);setError('');setState('preparing microphone');
+    await pcmPlayer.current.unlock();
+    const mic=new ConversationMic({interrupt:stop,partial:setText,state:setState,
+      final:(value,metrics)=>{voiceMetrics.current=metrics;latestSend.current(value);},
+      error:(message)=>{setError(message);setState('failed');setConversationMode(false);void liveMic.current?.stop();liveMic.current=null;}});
+    liveMic.current=mic;
+    try{await mic.start();}catch(e:any){await mic.stop();if(liveMic.current===mic)liveMic.current=null;setConversationMode(false);setError(e.message);setState('failed');}
   }
   async function newChat() {
     stop();
@@ -225,6 +247,12 @@ function App() {
         if (status.cancelled || status.status === "cancelled") return;
         if (status.status === "failed")
           throw new Error(status.error || "Speech synthesis failed");
+        if (status.status === 'streaming') {
+          setPlaying(true);setState('speaking');
+          await pcmPlayer.current.play('/api/audio/'+j.id+'/stream',status.sample_rate,()=>performance.mark(`echo:${tid}:playback-start`));
+          if(epoch.current===token){setPlaying(false);setState('ready');api('/audio/'+j.id,'DELETE').catch(()=>{});audioJob.current='';}
+          return;
+        }
         if (status.status === "ready") {
           const a = new Audio("/api/audio/" + j.id);
           audio.current = a;
@@ -272,16 +300,63 @@ function App() {
       }
     }
   }
-  async function send(override?: string) {
+  async function speakProgress(tid: string, token: number, segmentId?: string) {
+    const mark = (stage: string) => performance.mark(`echo:${tid}:${segmentId ?? "progress"}:${stage}`);
+    mark("tts-request");
+    let job = "";
+    try {
+      const j = await api("/speech", "POST", {progress: !segmentId, segment_id: segmentId, turn_id: tid,
+        voice: settings!.voice, speed: settings!.speed});
+      job = j.id;
+      if (epoch.current !== token) return;
+      audioJob.current = job;
+      while (epoch.current === token) {
+        const status = await api("/audio/" + job + "/status");
+        if (status.cancelled || status.status === "failed") return;
+        if(status.status==='streaming'){
+          mark('audio-ready');setPlaying(true);
+          try{await pcmPlayer.current.play('/api/audio/'+job+'/stream',status.sample_rate,()=>mark('playback-start'));}
+          finally{if(epoch.current===token)setPlaying(false);}
+          return;
+        }
+        if (status.status === "ready") {
+          if (epoch.current !== token) return;
+          mark("audio-ready");
+          const a = new Audio("/api/audio/" + job);
+          a.onplaying = () => mark("playback-start");
+          audio.current = a;
+          await new Promise<void>((resolve) => {
+            a.onended = () => resolve();
+            a.onerror = () => resolve();
+            // Cancellation resets playback; do not leave the final reply waiting.
+            const check = window.setInterval(() => {
+              if (epoch.current !== token) { window.clearInterval(check); resolve(); }
+            }, 100);
+            a.onended = () => { window.clearInterval(check); resolve(); };
+            a.onerror = () => { window.clearInterval(check); resolve(); };
+            a.play().catch(() => { window.clearInterval(check); resolve(); });
+          });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+    } catch { /* Final answer remains available if progress audio fails. */ }
+    finally {
+      if (job) api("/audio/" + job, "DELETE").catch(() => {});
+      if (audioJob.current === job) audioJob.current = "";
+    }
+  }
+  async function send(override?: string, voiceSubmit=false) {
     const value = (override ?? text).trim();
-    if (!value || busy || recording || !settings) return;
+    if (!value || ((!voiceSubmit) && (busy || recording)) || !settings) return;
+    const inputTimings=voiceSubmit?voiceMetrics.current:null;voiceMetrics.current=null;
     stop();
     const token = ++epoch.current;
     setBusy(true);
     setError("");
     setWarning("");
     setNotice("");
-    setTimings(null);
+    setTimings(inputTimings);
     setContext(null);
     setState("generating");
     setActiveQuery("");
@@ -298,6 +373,8 @@ function App() {
     let localAssistant = identifier();
     let completedId = "";
     let complete = false;
+    let progressAudio: Promise<void> | null = null;
+    let segmentedAnswer = false;
     try {
       if (!currentCid) {
         const c = await api("/conversations", "POST");
@@ -325,6 +402,7 @@ function App() {
           sources: [],
         },
       ]);
+      performance.mark(`echo:${tid}:request-send`);
       await chatStream(
         {
           conversation_id: currentCid,
@@ -348,6 +426,20 @@ function App() {
             if (data.query) setActiveQuery(data.query);
             if (data.warning) setWarning(data.warning);
           }
+          if (event === "speech_segment") {
+            performance.mark(`echo:${tid}:${data.segment_id}:segment-received`);
+            if (data.kind === "search") setWarning(data.text);
+            if (settings.auto_speak) {
+              if (data.kind === "answer") segmentedAnswer = true;
+              progressAudio = (progressAudio ?? Promise.resolve()).then(async () => {
+                if (epoch.current === token) await speakProgress(tid, token, data.segment_id);
+              });
+            }
+          }
+          if (event === "search_progress" && !progressAudio) {
+            setWarning(data.text);
+            if (settings.auto_speak) progressAudio = speakProgress(tid, token);
+          }
           if (event === "sources")
             update((m) => ({ ...m, sources: data.sources }));
           if (event === "text_replace")
@@ -357,7 +449,7 @@ function App() {
           if (event === "done") {
             completedId = data.message_id;
             complete = data.status === "complete";
-            setTimings(data.timings);
+            setTimings({...data.timings,...inputTimings});
             if (data.context) setContext(data.context);
             setState(data.status === "interrupted" ? "cancelled" : "ready");
             update((m) => ({ ...m, id: data.message_id, status: data.status }));
@@ -383,15 +475,19 @@ function App() {
       if (epoch.current === token) {
         setBusy(false);
         controller.current = null;
-        if (complete && settings.auto_speak) void say(completedId);
+        if (complete && settings.auto_speak) {
+          if (progressAudio) await progressAudio;
+          if (epoch.current === token && !segmentedAnswer) void say(completedId);
+        }
       }
     }
   }
+  latestSend.current=(value)=>{void send(value,true);};
   function releaseRecording() {
     if (recorder.current?.state === "recording") recorder.current.stop();
   }
   async function startRecording(held = false) {
-    if (busy || recording || micStarting.current) return;
+    if (recording || micStarting.current || conversationMode) return;
     micStarting.current = true;
     stop();
     discard.current = false;
@@ -474,16 +570,16 @@ function App() {
           if (!r.ok) throw new Error(j.detail || "Transcription failed");
           if (epoch.current !== token) return;
           setText(j.text);
-          setTimings({
+          const inputTimings={
             transcription_seconds: j.seconds,
             recording_seconds: j.duration,
             cold: j.cold,
-          });
+          };setTimings(inputTimings);voiceMetrics.current=inputTimings;
           setState("ready");
           setBusy(false);
           controller.current = null;
           transcript.current?.focus();
-          if (settings?.auto_send) void send(j.text);
+          if (settings?.auto_send) void send(j.text,true);
         } catch (e: any) {
           if (epoch.current === token) {
             setError(e.message);
@@ -755,9 +851,9 @@ function App() {
           <div ref={end} />
         </div>
         <section className="composer-area">
-          {health && health.ollama.state !== "ready" && (
+          {health && health.inference.state !== "ready" && (
             <div className="setup-banner">
-              <span>Ollama isn’t connected yet.</span>
+              <span>The inference runtime isn’t connected yet.</span>
               <button onClick={openSettings}>Check setup ↗</button>
             </div>
           )}
@@ -849,7 +945,7 @@ function App() {
               <div className="record-controls">
                 <button
                   className={recording ? "record active" : "record"}
-                  disabled={busy}
+                  disabled={conversationMode}
                   onClick={() =>
                     recording ? releaseRecording() : startRecording()
                   }
@@ -875,7 +971,7 @@ function App() {
                 </button>
                 <button
                   className="hold"
-                  disabled={busy}
+                  disabled={conversationMode}
                   onPointerDown={(e) => {
                     e.preventDefault();
                     e.currentTarget.setPointerCapture(e.pointerId);
@@ -893,10 +989,13 @@ function App() {
                 >
                   Hold to talk
                 </button>
+                <button className={conversationMode?'record active':'record'} onClick={()=>void toggleConversation()} aria-pressed={conversationMode}>
+                  {conversationMode?'Mic on · stop listening':'Conversation'}
+                </button>
               </div>
               <div className="send-tools">
-                {(busy || recording || playing || state === "synthesizing") && (
-                  <button className="stop" onClick={stop}>
+                {(busy || recording || playing || conversationMode || state === "synthesizing") && (
+                  <button className="stop" onClick={()=>{stop();if(liveMic.current){void liveMic.current.stop();liveMic.current=null;setConversationMode(false);}}}>
                     ■ Stop
                   </button>
                 )}
@@ -974,16 +1073,17 @@ function App() {
             <section>
               <h3>Components</h3>
               <div className="health-grid">
-                {["ollama", "search", "audio"].map((k) => (
+                {["inference", "search", "audio"].map((k) => (
                   <div key={k}>
                     <span>
                       {k === "audio"
                         ? "Local voice"
-                        : k === "ollama"
-                          ? "Ollama"
+                        : k === "inference"
+                          ? "Inference"
                           : "Web search"}
                     </span>
                     <strong>{health?.[k]?.state || "checking"}</strong>
+                    {health?.[k]?.detail && <p className="muted small">{health[k].detail}</p>}
                   </div>
                 ))}
               </div>
@@ -996,8 +1096,9 @@ function App() {
             </section>
             <section>
               <h3>Conversation</h3>
+              <p className="muted small">Inference runtime: {settings.runtime}</p>
               <label>
-                Ollama model
+                Served model alias
                 <input
                   value={settings.model}
                   onChange={(e) => patch("model", e.target.value)}
@@ -1009,7 +1110,7 @@ function App() {
                   <input
                     type="number"
                     min="2048"
-                    max="32768"
+                    max="65536"
                     value={settings.num_ctx}
                     onChange={(e) => patch("num_ctx", +e.target.value)}
                   />
@@ -1029,10 +1130,27 @@ function App() {
                 Input counts are conservative estimates. Your prompt and enabled
                 preferences stay in every request.
               </p>
+              <label>
+                Search memory
+                <select value={settings.search_context_policy || "legacy"}
+                  onChange={(e) => patch("search_context_policy", e.target.value)}>
+                  <option value="legacy">Original history</option>
+                  <option value="compact">Compact history for speech</option>
+                </select>
+              </label>
+              {settings.search_context_policy === "compact" && <label>
+                Search detail
+                <select value={settings.search_evidence_budget || 300}
+                  onChange={(e) => patch("search_evidence_budget", +e.target.value)}>
+                  <option value={200}>Brief</option>
+                  <option value={300}>Balanced</option>
+                  <option value={400}>Detailed</option>
+                </select>
+              </label>}
               <details>
                 <summary>Echo’s personality prompt</summary>
                 <p className="muted small">
-                  Imported from Ollama once. Saving creates a new version here
+                  Your saved Echo personality. Saving creates a new version here
                   and never changes the installed model.
                 </p>
                 <textarea
@@ -1064,6 +1182,14 @@ function App() {
             </section>
             <section>
               <h3>Voice</h3>
+              <label>Speech model
+                <select value={settings.tts_model} onChange={e=>setSettings({...settings,tts_model:e.target.value,
+                    voice:e.target.value.includes('Qwen3-TTS')?'soft-american':'af_heart'})}>
+                  <option value="mlx-community/Kokoro-82M-bf16">Kokoro · fast baseline</option>
+                  <option value="mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit">Qwen3-TTS · expressive voice descriptions</option>
+                  <option value="mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit">Qwen3-TTS · saved consistent voices</option>
+                </select>
+              </label>
               <label>
                 Voice
                 <select
@@ -1071,19 +1197,19 @@ function App() {
                   value={settings.voice}
                   onChange={(e) => patch("voice", e.target.value)}
                 >
-                  {(health?.voices || ["af_heart"]).map((v: string) => (
+                  {(settings.tts_model.includes('Qwen3-TTS')?['soft-american','soft-british','soft-german']:['af_heart','af_bella','af_nicole','af_sarah','af_sky','am_adam','am_michael','bf_emma','bf_isabella','bm_george','bm_lewis']).map((v: string) => (
                     <option key={v} value={v}>
-                      {v.replace(/^[ab][fm]_/, "")} ·{" "}
-                      {v[0] === "a" ? "US" : "UK"} ·{" "}
-                      {v[1] === "f" ? "female" : "male"}
+                      {v.startsWith('soft-') ? 'Soft female · '+v.slice(5) : v.replace(/^[ab][fm]_/, "")}
                     </option>
                   ))}
                 </select>
               </label>
+              {settings.tts_model.includes('1.7B-Base') && <p>Uses the same saved speaker recording for every reply. Direct emotion instructions are unavailable in this mode.</p>}
               <label>
                 Speaking speed · {settings.speed.toFixed(1)}×
                 <input
                   type="range"
+                  disabled={settings.tts_model.includes('Qwen3-TTS')}
                   min="0.5"
                   max="2"
                   step="0.1"
@@ -1108,13 +1234,19 @@ function App() {
                 Send transcripts without review
               </label>
               <button
-                onClick={() => say(undefined, true)}
+                onClick={async () => {
+                  try {
+                    const current = await api('/settings');
+                    await api('/settings','PUT',{...current,tts_model:settings.tts_model,voice:settings.voice,speed:settings.speed});
+                    await say(undefined,true);
+                  } catch(e:any) { setError(e.message); }
+                }}
                 disabled={busy || recording}
               >
                 Preview voice
               </button>
               <p className="muted small">
-                Local Qwen3 ASR · Kokoro speech. Models load on first use.
+                Local speech. Conversation mode sends at the end of each utterance and lets you interrupt by speaking. Manual recording keeps the review setting above.
               </p>
             </section>
             <section>

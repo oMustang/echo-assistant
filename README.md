@@ -1,5 +1,9 @@
 # IM · Echo
 
+Native testing: double-click `Test Echo.command`, or follow [the test-session instructions](docs/TESTING_LLAMA.md). This uses isolated test data; native setup and acceptance are still pending.
+
+**llama.cpp migration is staged, not activated.** The selected recovered model, preparation/benchmark commands, completed code and remaining release gates are documented in [the migration notes](docs/LLAMACPP_MIGRATION.md). Native installation and live acceptance are blocked in this execution session; the existing runtime remains selected. The older usage guide below describes that deployment.
+
 A local conversation app for your M1 Max: your existing Ollama `echo`, automatic optional web search, push-to-talk, editable transcripts, and automatic spoken replies. Auto-speak defaults **on**, as requested. Search defaults **Auto**: Echo chooses whether a turn needs public web evidence. Nothing modifies your installed Ollama model or trains a model.
 
 **Status:** implemented and runnable; Linux automated/browser verification passed. Actual Apple Silicon inference, Safari microphone recording, your installed `echo` model, and live SearXNG retrieval must still be verified on your Mac. See `TEST_REPORT.md` for the precise boundary.

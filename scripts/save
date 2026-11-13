@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ "$#" -ne 1 ]; then echo 'Usage: ./scripts/save "Describe the change"'; exit 2; fi
+./scripts/backup
+git add -A
+.venv/bin/python scripts/check-source.py
+if ! git diff --cached --quiet; then git commit -m "$1"; fi
+git push
+git push origin --tags

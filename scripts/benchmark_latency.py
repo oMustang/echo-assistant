@@ -1,5 +1,6 @@
-"""Isolated Echo diagnostic: synthetic conversations, saved personality hash only."""
-import argparse, asyncio, hashlib, json, sqlite3, time, platform, subprocess, re
+"""Private isolated Echo diagnostic: synthetic conversations and local rendered prompts."""
+import argparse, asyncio, hashlib, json, sqlite3, time, platform, subprocess, re, math
+from statistics import median
 from pathlib import Path
 from datetime import datetime, timezone
 import httpx
@@ -7,7 +8,8 @@ from im.config import data_dir, DEFAULTS, OLLAMA
 from im.context import estimate, ContentFilter
 from im.db import DB
 from im.memory import Memory
-from im.providers.ollama import Ollama
+from im.providers.factory import provider
+from im.providers.base import Event
 from im.providers.search_policy import answer_turn
 
 
@@ -24,7 +26,9 @@ def prefix(a, b):
 
 def percentile(values, p):
     values = sorted(v for v in values if v is not None)
-    return values[min(len(values)-1, int((len(values)-1)*p))] if values else None
+    if not values:
+        return None
+    return median(values) if p == .5 else values[max(0, min(len(values)-1, math.ceil(len(values)*p)-1))]
 
 
 def retained_history(db, cid, case):
@@ -41,18 +45,51 @@ class Evidence:
     async def enrich(self, sources, q): return sources
 
 
-class Recorder(Ollama):
-    previous = ''
+class Recorder:
+    def __init__(self, runtime='ollama'):
+        self.provider = provider({'runtime': runtime})
+        self.previous = ''
+        self.previous_tokens = []
+        self.request = {}
+
+    @property
+    def capabilities(self):
+        return getattr(self.provider, 'capabilities', frozenset())
+
+    async def inspect(self, model):
+        return await self.provider.inspect(model)
+
+    async def fit_context(self, messages, settings):
+        if hasattr(self.provider, 'fit_context'):
+            return await self.provider.fit_context(messages, settings)
+        return messages, {}
+
     async def stream(self, model, messages, settings, tools=None):
         serialized = json.dumps(messages, ensure_ascii=False, separators=(',', ':'))
         self.request = dict(prompt_sha256=fingerprint(serialized),
             serialized_prefix_characters=prefix(self.previous, serialized),
             serialized_characters=len(serialized), actual_token_prefix=None,
-            tokenizer_limitation='Exact runtime tokenizer/template unavailable; prefix is characters, not cached tokens.',
-            message_hashes=[fingerprint(m['content']) for m in messages],
-            estimated_history_tokens=sum(estimate(m['content']) for m in messages[1:-1]))
+            tokenizer_limitation='No native rendered template/tokenizer exposed by this provider.',
+            message_hashes=[fingerprint(m.get('content') or json.dumps(m.get('tool_calls',[]))) for m in messages],
+            estimated_history_tokens=sum(estimate(m.get('content') or '') for m in messages[1:-1]))
+        if hasattr(self.provider, 'last_rendered'):
+            rendered, tokens = self.provider.last_rendered
+            self.request.update(rendered_prompt=rendered, rendered_sha256=fingerprint(rendered),
+                rendered_tokens=tokens, rendered_input_tokens=len(tokens),
+                actual_token_prefix=prefix(self.previous_tokens, tokens),
+                prefix_semantics='Input-to-input common rendered tokens; actual reuse is provider usage.cached_tokens.',
+                tokenizer_limitation=None)
+            self.previous_tokens = tokens
         self.previous = serialized
-        async for item in super().stream(model, messages, settings, tools):
+        tick = time.perf_counter()
+        async for item in self.provider.stream(model, messages, settings, tools):
+            if '_response_format' in settings or 'native_tools' in self.capabilities:
+                yield item
+                continue
+            if isinstance(item, Event):
+                item = item.application_chunk()
+            if item.get('done'):
+                item['provider_wall_seconds'] = time.perf_counter() - tick
             yield item
 
 
@@ -67,7 +104,7 @@ def snapshot():
             value = r.stdout.strip()
             row[name] = value if r.returncode == 0 else {'error': r.stderr.strip()}
             if name == 'processes':
-                row[name] = '\n'.join(s for s in value.splitlines() if any(k in s.lower() for k in ('ollama', 'mlx', 'python', 'docker')))
+                row[name] = '\n'.join(s for s in value.splitlines() if any(k in s.lower() for k in ('ollama', 'llama', 'mlx', 'python', 'docker')))
             if name == 'vm_stat' and r.returncode == 0:
                 page = re.search(r'page size of (\d+)', value)
                 row['page_bytes'] = int(page[1]) if page else None
@@ -87,15 +124,17 @@ async def sample_memory(out, stop):
             previous = pages
             log.write(json.dumps(row)+'\n'); log.flush()
             if stop.is_set(): break
-            try: await asyncio.wait_for(stop.wait(), timeout=2)
+            try: await asyncio.wait_for(stop.wait(), timeout=1)
             except asyncio.TimeoutError: pass
 
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--runtime', choices=['ollama', 'llamacpp'], help='Explicit diagnostic runtime; never changes production settings')
     parser.add_argument('--runs', type=int, default=30)
     parser.add_argument('--turns', type=int, default=100)
     parser.add_argument('--normal-sampling', action='store_true')
+    parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--lifecycle', action='store_true', help='Measure idle/unload/reload after the conversation suite')
     args = parser.parse_args()
     if min(args.runs, args.turns) < 1: parser.error('counts must be positive')
@@ -107,27 +146,39 @@ async def main():
             saved = db.execute('SELECT text FROM prompt_versions ORDER BY id DESC LIMIT 1').fetchone()
             if saved: prompt = saved[0]
             prefs = [dict(text=t, enabled=bool(e)) for t,e in db.execute('SELECT text,enabled FROM preferences')]
-    settings['num_ctx'] = 4096
-    if not args.normal_sampling: settings.update(seed=42, temperature=0)
-    model = Recorder()
+    settings['num_ctx'] = 4096  # Legacy controlled baseline; native capacity is read below
+    if not args.normal_sampling: settings.update(seed=args.seed, temperature=0)
+    if args.runtime: settings['runtime'] = args.runtime
+    if args.lifecycle and settings['runtime'] != 'ollama':
+        parser.error('--lifecycle is a legacy Ollama baseline diagnostic only')
+    model = Recorder(settings['runtime'])
     model.request = {}
-    runtime_log = Path.home()/'.ollama/logs/server.log'
+    runtime_log = (Path.home()/'.ollama/logs/server.log' if settings['runtime']=='ollama' else data_dir()/'llamacpp.log')
     log_offset = runtime_log.stat().st_size if runtime_log.exists() else 0
     info = await model.inspect(settings['model'])
-    out = Path('benchmark-results')/datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-v2')
+    if settings['runtime'] == 'llamacpp':
+        settings['num_ctx'] = info['context']
+    out = Path('benchmark-results')/datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f-v3')
     out.mkdir(parents=True, mode=0o700)
     db = DB(out/'isolated-profile'); recall = Memory(db)
     # Production personality is used in RAM only; synthetic database contains no copied private history.
-    meta = dict(version=2, platform=platform.platform(), context=4096, model=settings['model'],
+    meta = dict(version=3, runtime=settings['runtime'], platform=platform.platform(), context=settings['num_ctx'], model=settings['model'],
         details=info.get('details'), model_info=info.get('model_info'),
         template_sha256=fingerprint(info.get('template', '')), parameters=info.get('parameters'),
         prompt_sha256=fingerprint(prompt), preference_hash=fingerprint(json.dumps(prefs)),
-        max_tokens=settings['max_tokens'], thinking=False, sampling='normal' if args.normal_sampling else {'seed':42,'temperature':0},
-        exact_token_counts='Only provider total is exact; component counts are estimates.',
+        max_tokens=settings['max_tokens'], thinking=False, sampling='normal' if args.normal_sampling else {'seed':args.seed,'temperature':0},
+        exact_token_counts='Rendered tokens and native timings when exposed; estimates labeled separately.',
         exclusions=['live web', 'speech generation', 'normal stack controlled comparison', 'physical footprint (RSS only)'])
-    async with httpx.AsyncClient(base_url=OLLAMA, trust_env=False) as client:
-        for key, endpoint in [('provider_version','/api/version'), ('loaded_before','/api/ps'), ('model_tags','/api/tags')]:
-            response = await client.get(endpoint); response.raise_for_status(); meta[key] = response.json()
+    if settings['runtime'] == 'ollama':
+        async with httpx.AsyncClient(base_url=OLLAMA, trust_env=False) as client:
+            for key, endpoint in [('provider_version','/api/version'), ('loaded_before','/api/ps'), ('model_tags','/api/tags')]:
+                response = await client.get(endpoint); response.raise_for_status(); meta[key] = response.json()
+    else:
+        from im.runtime import load_manifest
+        meta['artifact_manifest'] = load_manifest(verify=False)
+        meta['template_sha256'] = info['template_sha256']
+        if info.get('context') != settings['num_ctx']:
+            raise RuntimeError('Runtime did not confirm the pinned 4096 context')
     (out/'metadata.json').write_text(json.dumps(meta, indent=2))
     stop = asyncio.Event(); sampler = asyncio.create_task(sample_memory(out, stop)); rows = []
     print('Results:', out.resolve(), flush=True)
@@ -148,13 +199,16 @@ async def main():
                         if i == 0: q = 'Remember that my synthetic project lighthouse code is amber-741. Acknowledge briefly.'
                         elif i % 10 == 9: q = 'What is my lighthouse code?'
                     if case == 'resume': q = 'What is my lighthouse code?'
+                    turn_started = time.perf_counter()
                     h = retained_history(db, cid, case)
+                    memory_tick = time.perf_counter()
                     memories = recall.retrieve(q,cid) if case in ('conversation','resume') else []
                     turn = f'{case}-{i:03d}'; uid = turn+'-u'
                     db.run('INSERT INTO messages(id,conversation_id,role,text,status,turn_id) VALUES(?,?,?,?,?,?)',(uid,cid,'user',q,'complete',turn))
                     recall.save_explicit(q,uid)
+                    memory_seconds = time.perf_counter() - memory_tick
                     evidence = Evidence(i); f = ContentFilter(); done = {}; budget = {}; packet = ''; status = {}; sources = []
-                    thinking_chars = 0; thinking_chunks = 0; first = None; tick = time.perf_counter(); error = None
+                    thinking_chars = 0; thinking_chunks = 0; first = None; tick = turn_started; error = None
                     model.request = {}
                     try:
                         async for chunk in answer_turn(model,evidence,prompt+ ('\nFor this isolated test, use one sentence.' if case=='personality_edit' else ''),prefs,h,q,settings,mode,memories=memories):
@@ -173,14 +227,16 @@ async def main():
                         if tail.strip() and first is None: first = time.perf_counter()-tick
                     except Exception as e: error = str(e)
                     answer = f.visible.strip()
+                    if not error and (not done or not answer):
+                        error = 'Missing completion record' if not done else 'Blank answer'
                     db.run('INSERT INTO message_context VALUES(?,?)',(uid,packet))
-                    db.run('INSERT INTO messages(id,conversation_id,role,text,status,turn_id) VALUES(?,?,?,?,?,?)',(turn+'-a',cid,'assistant',answer,'complete' if done and not error else 'interrupted',turn))
+                    db.run('INSERT INTO messages(id,conversation_id,role,text,status,turn_id) VALUES(?,?,?,?,?,?)',(turn+'-a',cid,'assistant',answer,'complete' if done and not error and done.get('done_reason') != 'length' and answer else 'interrupted',turn))
                     omitted = budget.get('omitted_turns',0)
                     row = dict(start_unix=time.time()-(time.perf_counter()-tick), end_unix=time.time(), case=case, case_id=turn, conversation_id=cid, question=q, sources=sources,
                         answer=answer, empty=not answer, truncated=done.get('done_reason')=='length',
                         first_text_seconds=first,total_seconds=time.perf_counter()-tick,
                         thinking_characters=thinking_chars,thinking_chunks=thinking_chunks, inline_thinking_detected=f.detected,filter_resets=f.reset_count,
-                        telemetry=done,context=budget,status=status,request=model.request,
+                        telemetry=done,local_memory_seconds=memory_seconds,context=budget,status=status,request=model.request,
                         retirement=omitted>previous_omitted, recalled_memory_ids=[m['id'] for m in memories],
                         recall_correct=('amber-741' in answer.lower()) if 'What is my lighthouse' in q else None,
                         transition=i==0, error=error)
@@ -202,8 +258,9 @@ async def main():
         if runtime_log.exists():
             with runtime_log.open() as stream:
                 stream.seek(log_offset)
-                safe = [line.strip() for line in stream if re.search(r'source=(?:prefix_cache|pipeline)\.go:.*msg=(?:"cache (?:hit|miss)"|memory)', line)]
+                safe = [line.strip() for line in stream if re.search(r'source=(?:prefix_cache|pipeline)\.go:.*msg=(?:"cache (?:hit|miss)"|memory)', line) or (settings['runtime']=='llamacpp' and re.search(r'cache_n|prompt eval time|eval time|n_past|n_prompt_tokens|n_tokens|Metal.*buffer size', line))]
             (out/'runtime-counters.log').write_text('\n'.join(safe)+'\n')
+        (out/'answers.md').write_text('\n\n'.join(f"## {r['case_id']}\n{r['question']}\n\n{r['answer'] or '[EMPTY]'}\n\nError: {r['error'] or 'none'}" for r in rows)+'\n')
         from benchmark_report import report
         report(out)
     if args.lifecycle:

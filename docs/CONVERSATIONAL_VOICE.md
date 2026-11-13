@@ -1,0 +1,19 @@
+# Conversational voice testing
+
+Refresh Test Echo at http://127.0.0.1:8765. Click **Conversation**, allow the browser microphone permission, and wait for **listening**. Say a sentence and pause; Echo finalizes and sends it automatically. Start speaking during its reply to interrupt. **Mic on · stop listening** or **Stop** disables capture. Nothing listens on page load. Browser echo cancellation is requested; test with headphones first, then speakers to assess false interruptions on your hardware.
+
+Manual **Record** and **Hold to talk** remain available and can interrupt generation. Their automatic-send setting is under Voice; it is enabled in the current testing profile. Conversation mode always auto-submits finalized utterances. Turn it off for manual transcript review.
+
+Testing currently uses a fixed **Ryan** voice from Qwen3-TTS1.7B CustomVoice8bit. Settings → Voice → Speech model lets you compare Kokoro and Qwen; choose a voice then save. Qwen speed control is disabled because this adapter does not implement it. No cloning, reference audio or cloud voice service. Production speech settings and the saved personality are unchanged.
+
+Normal replies strongly prefer one short sentence under20 words. With the expressive model selected, the existing27B Qwen may emit a small leading delivery cue in its normal generation. The server removes it from text/audio, maps it to a fixed style instruction, and retains it for replay. This does not require another language-model call. Supported directions are neutral, warm, amused, excited, serious and quiet. These are delivery instructions, not a promise that every style is reliably audible. Inline laugh/sigh events are not enabled for this Qwen adapter; passing arbitrary bracketed tags through would risk reading them aloud.
+
+The existing Qwen0.6B ASR remains the manual-recording baseline. Conversation mode uses pinned Nemotron3.5 streaming ASR0.6B8bit with local SileroVADv5. Recognition runs while speaking. Endpoint settings:350ms silence debounce,160ms minimum speech,320ms pre-roll. There is necessarily some endpoint delay so brief pauses do not immediately split every sentence. Real voice/microphone/noise accuracy remains to be evaluated; the synthetic check is not proof of improved dictation.
+
+ASR and synthesis have separate warm subprocess lanes. Synthesis emits16bit PCM chunks before finishing the WAV. The browser buffers up to roughly one second ahead and drops scheduled buffers immediately on interruption. Synthesis cancellation is cooperative at waveform boundaries; a1.5s watchdog terminates a stalled/cold TTS worker if needed. A terminated worker must reload. Normal cooperative interruption preserves warm weights.
+
+New installations: run `scripts/setup`, `scripts/prepare-audio` for the baseline, then `scripts/prepare-conversation-audio` for the pinned conversational models. Model preparation downloads only when explicitly invoked; runtime loading is offline. Frontend build copies the pinned dependency's VAD/WASM assets locally; no CDN is required. The Python websocket dependency is pinned in requirements.lock. Leave the original model/profile allocation alone.
+
+Results and limitations: benchmark-results/voice-implementation-20261112/REPORT.md. No push or production promotion.
+
+November12 feedback update: Test Echo now uses **Serena**, the gentler female preset. The silence wait is **one second**, replacing350ms;650ms synthetic hesitation was kept in one utterance during a real browser test. Interruption detection is unchanged. Emotion includes restrained sigh/pause/laugh delivery instructions; actual sound quality needs listening. No raw inline directions are spoken. TTS has a bounded input-dependent code budget and a small local diagnostics log for investigating future run-on speech. See benchmark-results/voice-search-followup-20261112/REPORT.md for limitations and search results.

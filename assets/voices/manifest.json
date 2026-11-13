@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "voices": {
+    "soft-american": {
+      "text": "I’m here. Take your time, there’s no rush.",
+      "sha256": "eece70254edbb2571d6ffcc1e9c8308ff6e4a5b92c209253358d9ee5d039651a",
+      "sample_rate": 24000,
+      "duration": 3.28,
+      "synthetic": true,
+      "origin": "Qwen VoiceDesign warm audition, November 12, 2026"
+    },
+    "soft-british": {
+      "text": "I’m here. Take your time, there’s no rush.",
+      "sha256": "a11d3023f632da8ca342630c64bae5bb402ee5fd01a51b61dd403083f8e48fd3",
+      "sample_rate": 24000,
+      "duration": 4.08,
+      "synthetic": true,
+      "origin": "Qwen VoiceDesign warm audition, November 12, 2026"
+    },
+    "soft-german": {
+      "text": "I’m here. Take your time, there’s no rush.",
+      "sha256": "2bd2e77bcd0edceaa499246913182672c92c250b83e6ef5fd42aec87abd9b436",
+      "sample_rate": 24000,
+      "duration": 4.4,
+      "synthetic": true,
+      "origin": "Qwen VoiceDesign warm audition, November 12, 2026"
+    }
+  }
+}

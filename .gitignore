@@ -36,3 +36,15 @@ local-backups/
 .env.*
 !.env.example
 frontend/dist/
+.aws/
+.codex/
+.agents/
+data/
+diagnostics/
+exports/
+memory/
+# Recreated from pinned npm dependencies by frontend/scripts/copy-vad.mjs
+/frontend/public/vad/
+
+# Small immutable synthetic speaker references are application assets.
+!/assets/voices/*.wav

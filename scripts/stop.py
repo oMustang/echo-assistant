@@ -13,7 +13,7 @@ try:
         raise SystemExit("PID no longer belongs to IM; no process was stopped.")
     os.kill(pid, signal.SIGINT)
     print(
-        "Stopping IM. Ollama and search are left running. Stop search with ./scripts/search-stop."
+        "Stopping IM and its managed inference child. Stop search with ./scripts/search-stop."
     )
 except (ProcessLookupError, subprocess.CalledProcessError):
     p.unlink(missing_ok=True)
